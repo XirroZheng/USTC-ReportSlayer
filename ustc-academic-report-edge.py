@@ -1227,16 +1227,40 @@ def start_services(settings):
     report_mail_startup(settings, status)
 
 
+def stop_services(directory):
+    locks = ('process.lock', DASHBOARD_LOCK)
+    deadline = time.monotonic() + 60
+    requested = set()
+    while True:
+        services = [(lock, active_pid(directory, lock)) for lock in locks]
+        if all(pid is None for _, pid in services):
+            print('扫描与状态页服务均已停止。')
+            return
+        for lock, pid in services:
+            if pid and (lock, pid) not in requested:
+                try:
+                    request_process_stop(directory, lock, pid)
+                except ProcessLookupError:
+                    pass
+                requested.add((lock, pid))
+        if time.monotonic() >= deadline:
+            raise SystemExit('扫描或状态页仍在退出。请稍后用 ./start.sh status 查看。')
+        time.sleep(0.25)
+
+
 def main():
     global WORKER_STOP_MARKER
     parser = argparse.ArgumentParser(description=__doc__, epilog=f'运行参数和邮件设置见 {CONFIG_PATH}。')
-    parser.add_argument('command', choices=('test-mail', 'check', 'run', 'start', 'status', 'stop',
+    parser.add_argument('command', choices=('test-mail', 'check', 'run', 'start', 'status', 'stop', 'stop-all',
                                             'dashboard', 'dashboard-start', 'dashboard-stop', 'run-tabs'))
     args = parser.parse_args()
     if args.command == 'start':
         ensure_config(CONFIG_PATH, STATE_DIR)
     settings = read_settings(CONFIG_PATH, STATE_DIR)
     directory = settings.directory
+    if args.command == 'stop-all':
+        stop_services(directory)
+        return
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     logging.Formatter.converter = staticmethod(lambda timestamp: datetime.fromtimestamp(timestamp, BEIJING).timetuple())
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
