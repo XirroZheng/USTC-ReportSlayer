@@ -48,12 +48,10 @@ UNSELECTED = 'wxbg-index-table'
 SELECTED = 'yxbg-index-table'
 BEIJING = timezone(timedelta(hours=8))
 SCRIPT_DIR = Path(__file__).resolve().parent
-USER_CONFIG_PATH = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'ustc-report-slayer' / 'config.toml'
 USER_STATE_DIR = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / 'ustc-report-slayer'
 LEGACY_STATE_DIR = SCRIPT_DIR / 'state'
-LEGACY_CONFIG_PATH = SCRIPT_DIR / 'config.toml'
 STATE_DIR = LEGACY_STATE_DIR if LEGACY_STATE_DIR.is_dir() else USER_STATE_DIR
-CONFIG_PATH = LEGACY_CONFIG_PATH if LEGACY_CONFIG_PATH.is_file() and not USER_CONFIG_PATH.exists() else USER_CONFIG_PATH
+CONFIG_PATH = SCRIPT_DIR / 'config.toml'
 DEFAULT_INTERVAL = 30
 DASHBOARD_PORT = 8765
 DASHBOARD_LOCK = 'dashboard.lock'
@@ -858,6 +856,15 @@ def read_settings(path, default_directory=None):
     scanner = data.get('scanner', {})
     dashboard = data.get('dashboard', {})
     mail = data.get('mail', {})
+    if 'email' in data or 'smtp_code' in data:
+        email = data.get('email', '')
+        default_host = SMTP_HOST
+        if isinstance(email, str) and '@' in email:
+            domain = email.strip().rsplit('@', 1)[1].lower()
+            if domain not in ('qq.com', 'foxmail.com'):
+                default_host = ''
+        mail = dict(sender=email, recipient=email, authorization_code=data.get('smtp_code', ''),
+                    smtp_host=data.get('smtp_host', default_host), smtp_port=data.get('smtp_port', SMTP_PORT))
     if not all(isinstance(section, dict) for section in (scanner, dashboard, mail)):
         raise SystemExit('config.toml 中的 scanner、dashboard 和 mail 应使用 TOML 表。')
     interval = scanner.get('interval_seconds', DEFAULT_INTERVAL)
@@ -888,27 +895,15 @@ def ensure_config(path, directory):
         return
     try:
         legacy = read_legacy_mail(directory)
-        sender = json.dumps(legacy.get('sender', ''), ensure_ascii=False)
-        recipient = json.dumps(legacy.get('recipient', ''), ensure_ascii=False)
+        email = legacy.get('sender', '') if legacy.get('recipient') else ''
+        email = json.dumps(email if isinstance(email, str) else '', ensure_ascii=False)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
-            file.write(f'''# 修改后重新启动相应服务。
-[scanner]
-interval_seconds = {DEFAULT_INTERVAL}
-# state_dir = "/path/to/state"
-
-[dashboard]
-port = {DASHBOARD_PORT}
-
-[mail]
-# 发件或收件邮箱任一留空时关闭通知。
-sender = {sender}
-recipient = {recipient}
-smtp_host = "{SMTP_HOST}"
-smtp_port = {SMTP_PORT}
-# 可填写 SMTP 授权码，或留空读取已有的系统凭据。
-authorization_code = ""
+            file.write(f'''# QQ 邮箱地址，同时用于发件和收件。留空时关闭邮件通知。
+email = {email}
+# QQ 邮箱 SMTP 授权码。可留空以读取已有的系统凭据。
+smtp_code = ""
 ''')
         try:
             os.link(temporary, path)
@@ -947,7 +942,7 @@ def load_config(directory, mail=None):
         host = config.get('smtp_host', SMTP_HOST)
         port = config.get('smtp_port', SMTP_PORT)
         if not isinstance(host, str) or not host or re.search(r'\s', host):
-            raise ValueError('smtp_host 应为非空 SMTP 主机名。')
+            raise ValueError('请填写有效的 smtp_host。使用非 QQ 邮箱时需要填写服务商的 SMTP 主机。')
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError('smtp_port 应为 1 到 65535 的整数。')
         code = config.get('authorization_code', '') if mail is not None else ''
@@ -1270,8 +1265,8 @@ def main():
             print('邮件通知未启用。')
         else:
             with report_smtp_errors():
-                send_mail(config, '中科大学术报告通知测试', 'QQ 邮箱通知已配置，可接收选课成功邮件。')
-            print('测试邮件已交给 QQ 邮箱。')
+                    send_mail(config, '中科大学术报告通知测试', '邮箱通知已配置，可接收选课成功邮件。')
+            print('测试邮件已交给 SMTP 服务。')
     elif args.command in ('check', 'run', 'run-tabs'):
         signal.signal(signal.SIGTERM, lambda *_args: STOP.set())
         signal.signal(signal.SIGINT, lambda *_args: STOP.set())

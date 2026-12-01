@@ -20,22 +20,18 @@
 
 ## 配置文件
 
-编辑首次启动生成的 `~/.config/ustc-report-slayer/config.toml`。设置了 `XDG_CONFIG_HOME` 时，会使用对应目录。相对路径以配置文件所在目录为基准。修改设置后重启相应服务。
+首次启动会在项目目录生成 `config.toml`。用 QQ 邮箱时，只需填写以下两项。
 
-| 配置项 | 默认值 | 用途 |
-| --- | --- | --- |
-| `scanner.interval_seconds` | `30` | 每轮结束后的等待秒数，至少 10 |
-| `scanner.state_dir` | `~/.local/state/ustc-report-slayer/` | 专用浏览器配置、日志和 SQLite 数据目录 |
-| `dashboard.port` | `8765` | 本机状态页端口 |
-| `mail.sender`、`mail.recipient` | 空 | 发件和收件邮箱，任意一项为空即关闭邮件 |
-| `mail.smtp_host`、`mail.smtp_port` | `smtp.qq.com`、`465` | 使用隐式 TLS 的 SMTP 服务器 |
-| `mail.authorization_code` | 空 | SMTP 授权码。使用 QQ SMTP 时留空可读取平台保存的授权码 |
+```toml
+email = ""
+smtp_code = ""
+```
 
-邮箱和 SMTP 凭据齐备时，启动命令会提示「服务已启动，已配置邮箱和 SMTP」。邮箱留空或 SMTP 配置不完整时，扫描照常启动，终端会提示配置文件的位置。用 QQ 邮箱时，请开启 SMTP 服务并生成授权码，可直接填写在本机的配置文件中。也可以将授权码留空，使用下列凭据方式。
+`email` 同时是发件邮箱和收件邮箱。填入 QQ 邮箱生成的 SMTP 授权码，脚本会使用预设的 `smtp.qq.com:465`。邮箱留空时关闭通知，扫描照常运行。若已把授权码保存在系统凭据中，`smtp_code` 可以留空。
 
-- **macOS**在「钥匙串访问」的登录钥匙串中新建密码项目。名称填 `ustc-academic-reports`，账户填发件邮箱，密码填 SMTP 授权码。首次运行时按系统提示允许访问此项目。[Apple 钥匙串访问使用手册](https://support.apple.com/guide/keychain-access/add-a-password-to-a-keychain-kyca1120/mac)
-- **Linux**可读取旧版保存到 Secret Service 的授权码。需安装 `secret-tool`（Debian 或 Ubuntu 的 `libsecret-tools`），并在同一桌面会话解锁钥匙串。[secret-tool 使用说明](https://manpages.debian.org/unstable/libsecret-tools/secret-tool.1.en.html)
-- **WSL**可通过当前 Windows 用户的 DPAPI 读取旧版保存的授权码。Linux 和 WSL 从旧版升级时，会识别现有 `state/` 和脚本旁的旧配置。有旧版 `state/mail.json` 时，首次生成配置会沿用其中的邮箱地址。需要关闭通知时，可在当前配置文件中留空任意一项邮箱地址。
+其他邮箱服务商需要按其文档填写额外的 `smtp_host` 和 `smtp_port`。本脚本使用隐式 TLS，常见端口为 465。要求在 587 上使用 STARTTLS 的服务无法直接套用 QQ 的设置。
+
+已有的 macOS 钥匙串条目 `ustc-academic-reports`、Linux Secret Service 凭据和 WSL DPAPI 凭据仍可读取。升级时也可把旧的全局 `config.toml` 放到项目目录，原来的 `[mail]`、`[scanner]` 和 `[dashboard]` 字段仍可用。若旧数据目录是相对路径，请改为原目录的绝对路径。配置修改后重新启动服务，`config.toml` 由 Git 忽略。
 
 ## 查看和停止服务
 
