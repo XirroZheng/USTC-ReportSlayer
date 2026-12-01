@@ -2,12 +2,12 @@
 """中科大高新地点学术报告常驻脚本（Microsoft Edge）。check 只读预览，start 正式运行。"""
 
 import argparse
-import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import errno
+import fcntl
 import hashlib
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,13 +33,6 @@ from urllib.request import ProxyHandler, build_opener
 import webbrowser
 
 
-IS_WINDOWS = os.name == 'nt'
-if IS_WINDOWS:
-    import msvcrt
-else:
-    import fcntl
-
-
 PORTAL = 'https://yjs1.ustc.edu.cn/gsapp/sys/yjsemaphome/portal/index.do?forceCas=1'
 PORTAL_HOST = 'yjs1.ustc.edu.cn'
 AUTH_HOST = 'id.ustc.edu.cn'
@@ -57,7 +50,6 @@ DASHBOARD_PORT = 8765
 DASHBOARD_LOCK = 'dashboard.lock'
 STATUS_FILE = 'health.json'
 STOP = Event()
-WORKER_STOP_MARKER = None
 LOG = logging.getLogger('ustc-report')
 SMTP_HOST = 'smtp.qq.com'
 SMTP_PORT = 465
@@ -181,12 +173,6 @@ def notice_outcome(text):
     return None
 
 
-def worker_stopping():
-    if WORKER_STOP_MARKER is not None and WORKER_STOP_MARKER.exists():
-        STOP.set()
-    return STOP.is_set()
-
-
 class Ledger:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
@@ -278,15 +264,7 @@ def write_json(path, data):
         with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
             json.dump(data, file, ensure_ascii=False)
-        for attempt in range(5):
-            try:
-                temporary.replace(path)
-                return
-            except PermissionError:
-                if not IS_WINDOWS or attempt == 4:
-                    raise
-                # A concurrent reader on Windows can briefly deny a replace.
-                time.sleep(0.05)
+        temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -452,7 +430,7 @@ class BrowserPortal:
         now = datetime.now(BEIJING)
         previous_deadline = None
         deadlines_descending = True
-        while not worker_stopping():
+        while not STOP.is_set():
             for report in rows:
                 if can_enroll(report, now):
                     candidates[report.code] = report
@@ -482,7 +460,7 @@ class BrowserPortal:
         if span and span[0] > 1:
             self.turn_page('home', selected)
             rows, span = self.snapshot(selected)
-        while not worker_stopping():
+        while not STOP.is_set():
             result = next((row for row in rows if row.code == report.code), None)
             if result or not span or span[1] >= span[2]:
                 return result
@@ -552,7 +530,7 @@ class BrowserPortal:
         action = row.locator('a[id="selectBg"]:visible').filter(has_text=re.compile(r'^\s*选课\s*$'))
         if action.count() != 1:
             raise PortalError('没有找到唯一的可用选课按钮。')
-        if worker_stopping():
+        if STOP.is_set():
             return 'skipped'
         outcome = None
         self.native_result = None
@@ -581,7 +559,7 @@ class BrowserPortal:
                     ledger.db.execute("DELETE FROM reports WHERE code=? AND status='pending'", (current.code,))
                 return 'skipped'
             finish_by = time.monotonic() + 8
-            while time.monotonic() < finish_by and not worker_stopping():
+            while time.monotonic() < finish_by and not STOP.is_set():
                 self.check_native_dialog()
                 outcome = self.native_result or self.dismiss_result_dialogs()
                 if outcome:
@@ -605,7 +583,7 @@ class BrowserPortal:
 
 def check_pending(portal, ledger, *, notify=True):
     for report in ledger.by_status('pending', 60):
-        if worker_stopping():
+        if STOP.is_set():
             return
         if portal.find_report(report, selected=True):
             ledger.set(report, 'confirmed' if notify else 'confirmed_no_mail')
@@ -622,7 +600,7 @@ def run_cycle(portal, ledger, config):
     if portal.status:
         portal.status.update(auth='valid', last_scan_at=time.time(), matches=len(candidates))
     for candidate in candidates:
-        if worker_stopping():
+        if STOP.is_set():
             break
         if not ledger.may_attempt(candidate):
             continue
@@ -648,7 +626,7 @@ def run_cycle(portal, ledger, config):
 
 def wait_for_browser(page, seconds):
     deadline = time.monotonic() + seconds
-    while not worker_stopping() and not page.is_closed():
+    while not STOP.is_set() and not page.is_closed():
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return
@@ -677,7 +655,7 @@ def browser_loop(directory, interval, preview=False, status=None, mail=None, das
     mail_warning = None
     if not preview:
         try:
-            config = load_config(directory, mail)
+            config = load_mail_config(mail)
         except SystemExit as error:
             if dashboard_port is None:
                 raise
@@ -698,7 +676,7 @@ def browser_loop(directory, interval, preview=False, status=None, mail=None, das
                 page.bring_to_front()
             needs_portal = True
             waiting = False
-            while not worker_stopping():
+            while not STOP.is_set():
                 if page.is_closed():
                     raise SystemExit('专用浏览器已关闭。重新运行 start 或 run 可恢复。')
                 try:
@@ -780,67 +758,12 @@ def mail_authorization_code(value):
     return code
 
 
-class MailCredentialError(RuntimeError):
-    pass
-
-
-def running_in_wsl():
-    return sys.platform == 'linux' and (
-        'microsoft' in os.uname().release.casefold()
-        or bool(os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'))
-    )
-
-
-def linux_keyring(directory, sender):
-    # Keep the profile identifier used by existing Linux mail configurations.
-    profile = hashlib.sha256(os.fsencode(directory.resolve())).hexdigest()
-    attributes = ['service', 'ustc-academic-reports', 'profile', profile, 'account', sender]
-    try:
-        result = subprocess.run(['secret-tool', 'lookup', *attributes],
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
-    except FileNotFoundError:
-        raise MailCredentialError('缺少 secret-tool。请安装 libsecret-tools 或发行版提供的对应软件包。') from None
-    except (OSError, subprocess.SubprocessError):
-        raise MailCredentialError('无法访问 Linux 钥匙串。请在同一桌面用户会话中解锁钥匙串后重试。') from None
-    if not result.stdout and not result.stderr:
-        raise MailCredentialError('钥匙串中没有此邮箱的授权码。请检查 config.toml 的邮件设置。')
-    if result.returncode:
-        raise MailCredentialError('钥匙串操作失败。请确认 Secret Service 正在运行、钥匙串已解锁，然后重试。')
-    return result.stdout.decode('ascii', errors='replace')
-
-
-def mac_keychain(sender):
-    try:
-        result = subprocess.run(
-            ['/usr/bin/security', 'find-generic-password', '-s', 'ustc-academic-reports', '-a', sender, '-w'],
-            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise MailCredentialError('无法读取 macOS 钥匙串。请解锁登录钥匙串并检查 ustc-academic-reports 条目。') from None
-    return result.stdout.decode('ascii', errors='replace')
-
-
-def windows_dpapi(value):
-    command = ("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; "
-               "$data=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
-               "$value=[Security.Cryptography.ProtectedData]::Unprotect("
-               "$data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); "
-               "[Console]::Out.Write([Convert]::ToBase64String($value))")
-    try:
-        helper = '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
-        result = subprocess.run([helper, '-NoProfile', '-NonInteractive', '-Command', command],
-                                input=base64.b64encode(value), capture_output=True, timeout=20, check=True)
-        return base64.b64decode(result.stdout.strip(), validate=True)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        raise MailCredentialError('无法通过 WSL 读取当前 Windows 用户的 DPAPI 邮箱配置。') from None
-
-
 @dataclass(frozen=True)
 class Settings:
     directory: Path
     interval: int
     port: int
-    mail: dict | None
+    mail: dict
 
 
 def read_settings(path, default_directory=None):
@@ -849,7 +772,7 @@ def read_settings(path, default_directory=None):
         with path.open('rb') as file:
             data = tomllib.load(file)
     except FileNotFoundError:
-        return Settings(default_directory, DEFAULT_INTERVAL, DASHBOARD_PORT, None)
+        return Settings(default_directory, DEFAULT_INTERVAL, DASHBOARD_PORT, {})
     except (OSError, ValueError) as error:
         raise SystemExit(f'无法读取 {path.name}。{error}') from None
 
@@ -880,29 +803,16 @@ def read_settings(path, default_directory=None):
     return Settings(directory, interval, port, mail)
 
 
-def read_legacy_mail(directory):
-    try:
-        config = json.loads((directory / 'mail.json').read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return {}
-    if not isinstance(config, dict):
-        raise ValueError('旧版 mail.json 格式不正确。')
-    return config
-
-
-def ensure_config(path, directory):
+def ensure_config(path):
     if path.exists():
         return
     try:
-        legacy = read_legacy_mail(directory)
-        email = legacy.get('sender', '') if legacy.get('recipient') else ''
-        email = json.dumps(email if isinstance(email, str) else '', ensure_ascii=False)
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
             file.write(f'''# QQ 邮箱地址，同时用于发件和收件。留空时关闭邮件通知。
-email = {email}
-# QQ 邮箱 SMTP 授权码。可留空以读取已有的系统凭据。
+email = ""
+# 邮箱服务商生成的 SMTP 授权码。
 smtp_code = ""
 # 每轮扫描结束后的等待时间，单位为秒。
 scan_interval_seconds = {DEFAULT_INTERVAL}
@@ -913,26 +823,13 @@ scan_interval_seconds = {DEFAULT_INTERVAL}
             pass
         finally:
             temporary.unlink(missing_ok=True)
-    except (OSError, ValueError) as error:
+    except OSError as error:
         raise SystemExit(f'无法创建 {path}。{error}') from None
 
 
-def stored_authorization_code(directory, sender, legacy):
-    if sys.platform == 'darwin':
-        return mac_keychain(sender)
-    protected = legacy.get('authorization_code_dpapi')
-    if running_in_wsl() and legacy.get('authorization_code_keyring') is not True:
-        if legacy.get('sender') != sender or not isinstance(protected, str):
-            raise MailCredentialError('当前发件邮箱没有旧版 DPAPI 配置。请填写 config.toml 的授权码。')
-        return windows_dpapi(base64.b64decode(protected, validate=True)).decode('ascii')
-    if isinstance(protected, str) and sys.platform == 'linux':
-        raise MailCredentialError('旧版邮箱配置使用 Windows DPAPI。请填写当前 Linux 的 config.toml。')
-    return linux_keyring(directory, sender)
-
-
-def load_config(directory, mail=None):
+def load_mail_config(mail):
     try:
-        config = read_legacy_mail(directory) if mail is None else mail
+        config = mail or {}
         sender = config.get('sender', '')
         recipient = config.get('recipient', '')
         if not isinstance(sender, str) or not isinstance(recipient, str):
@@ -947,36 +844,21 @@ def load_config(directory, mail=None):
             raise ValueError('请填写有效的 smtp_host。使用非 QQ 邮箱时需要填写服务商的 SMTP 主机。')
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError('smtp_port 应为 1 到 65535 的整数。')
-        code = config.get('authorization_code', '') if mail is not None else ''
+        code = config.get('authorization_code', '')
         if not isinstance(code, str):
             raise ValueError('邮件授权码应使用字符串。')
         if not code.strip():
-            if host.lower() != SMTP_HOST:
-                raise ValueError('自定义 SMTP 主机需要在 config.toml 中填写授权码。')
-            legacy = config if mail is None else {}
-            if mail is not None and running_in_wsl():
-                legacy = read_legacy_mail(directory)
-            code = stored_authorization_code(directory, sender, legacy)
+            raise ValueError('请填写 smtp_code（SMTP 授权码）。')
         code = mail_authorization_code(code) if host.lower() == SMTP_HOST else code.rstrip('\r\n')
-        if not code.strip():
-            raise ValueError('SMTP 授权码为空。')
         return dict(sender=sender, recipient=recipient, authorization_code=code, smtp_host=host, smtp_port=port)
-    except MailCredentialError as error:
-        raise SystemExit(str(error)) from None
-    except OSError:
-        raise SystemExit('无法读取当前用户的邮箱配置，请检查 config.toml。') from None
     except ValueError as error:
         raise SystemExit(f'{error} 请检查 config.toml。') from None
 
 
 def try_process_lock(lock, *, reader=False):
+    kind = fcntl.LOCK_SH if reader else fcntl.LOCK_EX
     try:
-        if IS_WINDOWS:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            kind = fcntl.LOCK_SH if reader else fcntl.LOCK_EX
-            fcntl.flock(lock, kind | fcntl.LOCK_NB)
+        fcntl.flock(lock, kind | fcntl.LOCK_NB)
     except OSError as error:
         if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
             return False
@@ -984,59 +866,25 @@ def try_process_lock(lock, *, reader=False):
     return True
 
 
-def release_process_lock(lock):
-    if IS_WINDOWS:
-        lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-    else:
-        fcntl.flock(lock, fcntl.LOCK_UN)
-
-
-def stop_marker(directory, lock_name, pid):
-    return directory / f'{lock_name}.{pid}.stop'
-
-
 @contextmanager
 def exclusive_runner(directory, lock_name='process.lock'):
     with (directory / lock_name).open('a+b', buffering=0) as lock:
         if not try_process_lock(lock):
             raise SystemExit('已有进程持有此任务的运行锁。')
-        pid = os.getpid()
-        marker = stop_marker(directory, lock_name, pid) if IS_WINDOWS else None
-        try:
-            if marker is not None:
-                marker.unlink(missing_ok=True)
-            # Windows locks byte zero. Keep the published PID in the unlocked region.
-            offset = 1 if IS_WINDOWS else 0
-            lock.truncate(offset)
-            lock.write(str(pid).encode('ascii'))
-            yield marker
-        finally:
-            if marker is not None:
-                marker.unlink(missing_ok=True)
-            release_process_lock(lock)
+        lock.truncate(0)
+        lock.write(str(os.getpid()).encode('ascii'))
+        yield
 
 
 def active_pid(directory, lock_name='process.lock'):
     try:
-        mode = 'r+b' if IS_WINDOWS else 'rb'
-        with (directory / lock_name).open(mode, buffering=0) as lock:
-            if try_process_lock(lock, reader=True):
-                release_process_lock(lock)
-            else:
-                lock.seek(1 if IS_WINDOWS else 0)
+        with (directory / lock_name).open('rb', buffering=0) as lock:
+            if not try_process_lock(lock, reader=True):
                 raw_pid = lock.read().strip()
                 return int(raw_pid) if raw_pid.isdigit() else 0
     except FileNotFoundError:
         pass
     return None
-
-
-def request_process_stop(directory, lock_name, pid):
-    if IS_WINDOWS:
-        stop_marker(directory, lock_name, pid).touch(exist_ok=True)
-    else:
-        os.kill(pid, signal.SIGTERM)
 
 
 def read_worker_status(directory):
@@ -1128,32 +976,23 @@ def serve_dashboard(directory, port):
             pass
 
     with ThreadingHTTPServer(('127.0.0.1', port), DashboardHandler) as server:
-        with exclusive_runner(directory, DASHBOARD_LOCK) as marker:
-            if marker is None:
-                server.serve_forever()
-            else:
-                server.timeout = 0.5
-                while not marker.exists():
-                    server.handle_request()
+        with exclusive_runner(directory, DASHBOARD_LOCK):
+            server.serve_forever()
 
 
 def spawn_background(directory, command, lock_name, log_name):
     stdout_path = directory / log_name
-    launch_options = ({'creationflags': subprocess.DETACHED_PROCESS} if IS_WINDOWS else
-                      {'start_new_session': True})
     with stdout_path.open('ab') as output:
         process = subprocess.Popen(
             [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), command],
             stdin=subprocess.DEVNULL,
-            stdout=output, stderr=subprocess.STDOUT, **launch_options,
+            stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
         )
     for _ in range(25):
         if process.poll() is not None:
             raise SystemExit(f'后台进程启动失败，请查看 {stdout_path}')
-        owner = active_pid(directory, lock_name)
-        # The Windows venv launcher can start a second process that owns the lock.
-        if owner and (IS_WINDOWS or owner == process.pid):
-            return owner
+        if active_pid(directory, lock_name) == process.pid:
+            return process.pid
         time.sleep(0.2)
     raise SystemExit(f'尚未确认进程启动，请查看 {stdout_path}')
 
@@ -1184,7 +1023,7 @@ def report_mail_startup(settings, status):
     warning = status.get('mail_warning')
     if mail_enabled is None:
         try:
-            mail_enabled = load_config(settings.directory, settings.mail) is not None
+            mail_enabled = load_mail_config(settings.mail) is not None
         except SystemExit as error:
             warning = str(error)
     if mail_enabled:
@@ -1236,7 +1075,7 @@ def stop_services(directory):
         for lock, pid in services:
             if pid and (lock, pid) not in requested:
                 try:
-                    request_process_stop(directory, lock, pid)
+                    os.kill(pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
                 requested.add((lock, pid))
@@ -1246,13 +1085,12 @@ def stop_services(directory):
 
 
 def main():
-    global WORKER_STOP_MARKER
     parser = argparse.ArgumentParser(description=__doc__, epilog=f'运行参数和邮件设置见 {CONFIG_PATH}。')
     parser.add_argument('command', choices=('test-mail', 'check', 'run', 'start', 'status', 'stop', 'stop-all',
                                             'dashboard', 'dashboard-start', 'dashboard-stop', 'run-tabs'))
     args = parser.parse_args()
     if args.command == 'start':
-        ensure_config(CONFIG_PATH, STATE_DIR)
+        ensure_config(CONFIG_PATH)
     settings = read_settings(CONFIG_PATH, STATE_DIR)
     directory = settings.directory
     if args.command == 'stop-all':
@@ -1262,7 +1100,7 @@ def main():
     logging.Formatter.converter = staticmethod(lambda timestamp: datetime.fromtimestamp(timestamp, BEIJING).timetuple())
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
     if args.command == 'test-mail':
-        config = load_config(directory, settings.mail)
+        config = load_mail_config(settings.mail)
         if config is None:
             print('邮件通知未启用。')
         else:
@@ -1272,8 +1110,7 @@ def main():
     elif args.command in ('check', 'run', 'run-tabs'):
         signal.signal(signal.SIGTERM, lambda *_args: STOP.set())
         signal.signal(signal.SIGINT, lambda *_args: STOP.set())
-        with exclusive_runner(directory) as marker:
-            WORKER_STOP_MARKER = marker
+        with exclusive_runner(directory):
             preview = args.command == 'check'
             status = WorkerStatus(directory, settings.interval)
             status.update('starting', '正在启动只读预览。' if preview else '正在启动选课浏览器。')
@@ -1292,7 +1129,7 @@ def main():
     elif args.command == 'dashboard-stop':
         pid = active_pid(directory, DASHBOARD_LOCK)
         if pid:
-            request_process_stop(directory, DASHBOARD_LOCK, pid)
+            os.kill(pid, signal.SIGTERM)
             print('已请求状态页服务停止。')
         else:
             print('状态页服务当前未运行。')
@@ -1301,7 +1138,7 @@ def main():
         if not pid:
             print('扫描任务当前未运行。')
         elif args.command == 'stop':
-            request_process_stop(directory, 'process.lock', pid)
+            os.kill(pid, signal.SIGTERM)
             print('已请求后台进程停止。')
         else:
             print(f'扫描任务运行中（PID {pid}）。日志：{directory / "resident.log"}')
