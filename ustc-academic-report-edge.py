@@ -52,7 +52,7 @@ USER_STATE_DIR = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local'
 LEGACY_STATE_DIR = SCRIPT_DIR / 'state'
 STATE_DIR = LEGACY_STATE_DIR if LEGACY_STATE_DIR.is_dir() else USER_STATE_DIR
 CONFIG_PATH = SCRIPT_DIR / 'config.toml'
-DEFAULT_INTERVAL = 30
+DEFAULT_INTERVAL = 60
 DASHBOARD_PORT = 8765
 DASHBOARD_LOCK = 'dashboard.lock'
 STATUS_FILE = 'health.json'
@@ -867,9 +867,9 @@ def read_settings(path, default_directory=None):
                     smtp_host=data.get('smtp_host', default_host), smtp_port=data.get('smtp_port', SMTP_PORT))
     if not all(isinstance(section, dict) for section in (scanner, dashboard, mail)):
         raise SystemExit('config.toml 中的 scanner、dashboard 和 mail 应使用 TOML 表。')
-    interval = scanner.get('interval_seconds', DEFAULT_INTERVAL)
+    interval = data.get('scan_interval_seconds', scanner.get('interval_seconds', DEFAULT_INTERVAL))
     if type(interval) is not int or interval < 10:
-        raise SystemExit('config.toml 中的 scanner.interval_seconds 应为至少 10 的整数。')
+        raise SystemExit('config.toml 中的扫描间隔应为至少 10 秒的整数，请检查 scan_interval_seconds。')
     port = dashboard.get('port', DASHBOARD_PORT)
     if type(port) is not int or not 1 <= port <= 65535:
         raise SystemExit('config.toml 中的 dashboard.port 应为 1 到 65535 的整数。')
@@ -904,6 +904,8 @@ def ensure_config(path, directory):
 email = {email}
 # QQ 邮箱 SMTP 授权码。可留空以读取已有的系统凭据。
 smtp_code = ""
+# 每轮扫描结束后的等待时间，单位为秒。
+scan_interval_seconds = {DEFAULT_INTERVAL}
 ''')
         try:
             os.link(temporary, path)
@@ -1047,7 +1049,7 @@ def read_worker_status(directory):
         return dict(saved, pid=None, auth='unknown', state='stopped', detail='选课进程当前已停止。')
     if not pid or saved.get('pid') != pid:
         return dict(pid=pid or None, auth='unknown', state='starting', detail='等待选课进程上报状态。')
-    if time.time() - saved.get('updated_at', 0) > max(90, saved.get('interval', 30) + 60):
+    if time.time() - saved.get('updated_at', 0) > max(90, saved.get('interval', DEFAULT_INTERVAL) + 60):
         return dict(saved, auth='unknown', state='stale', detail='进程仍在，但一段时间没有上报进度。请查看专用浏览器和日志。')
     return saved
 
