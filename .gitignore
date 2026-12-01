@@ -1,5 +1,6 @@
 # Local configuration and browser state
 state/
+config.toml
 edge-profile/
 mail.json
 health.json

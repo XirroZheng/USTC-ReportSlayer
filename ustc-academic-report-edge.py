@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import errno
-import getpass
 import hashlib
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +26,7 @@ import sys
 from tempfile import NamedTemporaryFile
 from threading import Event
 import time
+import tomllib
 import unicodedata
 from urllib.parse import urlparse
 
@@ -46,6 +46,8 @@ UNSELECTED = 'wxbg-index-table'
 SELECTED = 'yxbg-index-table'
 BEIJING = timezone(timedelta(hours=8))
 STATE_DIR = Path(__file__).resolve().parent / 'state'
+CONFIG_PATH = STATE_DIR.parent / 'config.toml'
+DEFAULT_INTERVAL = 30
 DASHBOARD_PORT = 8765
 DASHBOARD_LOCK = 'dashboard.lock'
 STATUS_FILE = 'health.json'
@@ -235,6 +237,8 @@ def report_smtp_errors():
 
 
 def send_pending(ledger, config):
+    if config is None:
+        return
     for report in ledger.by_status('confirmed'):
         try:
             title = ' '.join(report.title.split())
@@ -591,12 +595,12 @@ class BrowserPortal:
         return outcome
 
 
-def check_pending(portal, ledger):
+def check_pending(portal, ledger, *, notify=True):
     for report in ledger.by_status('pending', 60):
         if worker_stopping():
             return
         if portal.find_report(report, selected=True):
-            ledger.set(report, 'confirmed')
+            ledger.set(report, 'confirmed' if notify else 'confirmed_no_mail')
             LOG.info('已选记录核对成功 · %s', report.title)
         else:
             ledger.set(report, 'pending')
@@ -605,7 +609,7 @@ def check_pending(portal, ledger):
 def run_cycle(portal, ledger, config):
     portal.dismiss_result_dialogs()
     portal.require_clear_dialogs()
-    check_pending(portal, ledger)
+    check_pending(portal, ledger, notify=config is not None)
     candidates = portal.scan()
     if portal.status:
         portal.status.update(auth='valid', last_scan_at=time.time(), matches=len(candidates))
@@ -627,7 +631,7 @@ def run_cycle(portal, ledger, config):
             continue
         portal.require_clear_dialogs()
         if portal.find_report(report, selected=True):
-            ledger.set(report, 'confirmed')
+            ledger.set(report, 'confirmed' if config is not None else 'confirmed_no_mail')
             LOG.info('选课成功 · %s · %s', report.title, report.place)
             send_pending(ledger, config)
         else:
@@ -656,12 +660,12 @@ def open_edge(playwright, directory):
                          f'且该专用配置目录可写、未被占用。\n{error}') from None
 
 
-def browser_loop(directory, interval, preview=False, status=None):
+def browser_loop(directory, interval, preview=False, status=None, mail=None):
     try:
         from playwright.sync_api import Error, sync_playwright
     except ImportError:
         raise SystemExit('请使用脚本目录内的 .venv/bin/python 运行。') from None
-    config = None if preview else load_config(directory)
+    config = None if preview else load_config(directory, mail)
     ledger = None if preview else Ledger(directory / 'reports.sqlite3')
     with sync_playwright() as playwright:
         context = open_edge(playwright, directory)
@@ -762,33 +766,39 @@ def running_in_wsl():
     )
 
 
-def linux_keyring(directory, sender, *, code=None):
-    # Use the same slot when updating this account, and separate other accounts and state directories.
+def linux_keyring(directory, sender):
+    # Keep the profile identifier used by existing Linux mail configurations.
     profile = hashlib.sha256(os.fsencode(directory.resolve())).hexdigest()
     attributes = ['service', 'ustc-academic-reports', 'profile', profile, 'account', sender]
-    operation = ['lookup'] if code is None else ['store', '--label=中科大学术报告 QQ SMTP']
     try:
-        result = subprocess.run(['secret-tool', *operation, *attributes],
-                                input=b'' if code is None else code.encode('ascii'),
-                                capture_output=True, timeout=20)
+        result = subprocess.run(['secret-tool', 'lookup', *attributes],
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
     except FileNotFoundError:
         raise MailCredentialError('缺少 secret-tool。请安装 libsecret-tools 或发行版提供的对应软件包。') from None
     except (OSError, subprocess.SubprocessError):
         raise MailCredentialError('无法访问 Linux 钥匙串。请在同一桌面用户会话中解锁钥匙串后重试。') from None
-    if code is None and not result.stdout and not result.stderr:
-        raise MailCredentialError('钥匙串中没有此邮箱的授权码。请在当前数据目录运行 configure。')
+    if not result.stdout and not result.stderr:
+        raise MailCredentialError('钥匙串中没有此邮箱的授权码。请检查 config.toml 的邮件设置。')
     if result.returncode:
         raise MailCredentialError('钥匙串操作失败。请确认 Secret Service 正在运行、钥匙串已解锁，然后重试。')
-    if code is None:
-        return result.stdout.decode('ascii', errors='replace')
+    return result.stdout.decode('ascii', errors='replace')
 
 
-def windows_dpapi(value, *, protect):
-    # WSL interop is used only here. Pass secrets through anonymous pipes.
-    method = 'Protect' if protect else 'Unprotect'
+def mac_keychain(sender):
+    try:
+        result = subprocess.run(
+            ['/usr/bin/security', 'find-generic-password', '-s', 'ustc-academic-reports', '-a', sender, '-w'],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise MailCredentialError('无法读取 macOS 钥匙串。请解锁登录钥匙串并检查 ustc-academic-reports 条目。') from None
+    return result.stdout.decode('ascii', errors='replace')
+
+
+def windows_dpapi(value):
     command = ("$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; "
                "$data=[Convert]::FromBase64String([Console]::In.ReadToEnd()); "
-               f"$value=[Security.Cryptography.ProtectedData]::{method}("
+               "$value=[Security.Cryptography.ProtectedData]::Unprotect("
                "$data,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); "
                "[Console]::Out.Write([Convert]::ToBase64String($value))")
     try:
@@ -797,59 +807,93 @@ def windows_dpapi(value, *, protect):
                                 input=base64.b64encode(value), capture_output=True, timeout=20, check=True)
         return base64.b64decode(result.stdout.strip(), validate=True)
     except (OSError, subprocess.SubprocessError, ValueError):
-        raise OSError('无法通过 WSL 访问当前用户的 Windows DPAPI。') from None
+        raise MailCredentialError('无法通过 WSL 读取当前 Windows 用户的 DPAPI 邮箱配置。') from None
 
 
-def configure(directory):
+@dataclass(frozen=True)
+class Settings:
+    directory: Path
+    interval: int
+    port: int
+    mail: dict | None
+
+
+def read_settings(path):
     try:
-        sender = mail_address(input('QQ 发件邮箱地址：'), '发件邮箱地址')
-        recipient = mail_address(input('收件邮箱地址（回车使用发件邮箱）：').strip() or sender, '收件邮箱地址')
-        code = mail_authorization_code(getpass.getpass('QQ 邮箱 SMTP 授权码：'))
-    except (EOFError, KeyboardInterrupt):
-        raise SystemExit('\n已取消邮箱配置。') from None
-    except ValueError as error:
-        raise SystemExit(f'{error} 请重新运行 configure。') from None
-    config = dict(sender=sender, recipient=recipient)
-    try:
-        if running_in_wsl():
-            encrypted = windows_dpapi(code.encode('ascii'), protect=True)
-            config['authorization_code_dpapi'] = base64.b64encode(encrypted).decode('ascii')
-        else:
-            linux_keyring(directory, sender, code=code)
-            config['authorization_code_keyring'] = True
-    except (MailCredentialError, OSError) as error:
-        raise SystemExit(str(error)) from None
-    write_json(directory / 'mail.json', config)
-    print('QQ 邮件配置已保存。可运行 test-mail 验证收信。')
+        with path.open('rb') as file:
+            data = tomllib.load(file)
+    except FileNotFoundError:
+        return Settings(path.parent / 'state', DEFAULT_INTERVAL, DASHBOARD_PORT, None)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'无法读取 {path.name}。{error}') from None
+
+    scanner = data.get('scanner', {})
+    dashboard = data.get('dashboard', {})
+    mail = data.get('mail', {})
+    if not all(isinstance(section, dict) for section in (scanner, dashboard, mail)):
+        raise SystemExit('config.toml 中的 scanner、dashboard 和 mail 应使用 TOML 表。')
+    interval = scanner.get('interval_seconds', DEFAULT_INTERVAL)
+    if type(interval) is not int or interval < 10:
+        raise SystemExit('config.toml 中的 scanner.interval_seconds 应为至少 10 的整数。')
+    port = dashboard.get('port', DASHBOARD_PORT)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise SystemExit('config.toml 中的 dashboard.port 应为 1 到 65535 的整数。')
+    directory = scanner.get('state_dir', 'state')
+    if not isinstance(directory, str) or not directory.strip():
+        raise SystemExit('config.toml 中的 scanner.state_dir 应为目录路径。')
+    directory = (path.parent / Path(directory).expanduser()).resolve()
+    return Settings(directory, interval, port, mail)
 
 
-def load_config(directory):
+def read_legacy_mail(directory):
     try:
         config = json.loads((directory / 'mail.json').read_text(encoding='utf-8'))
-        if not isinstance(config, dict):
-            raise ValueError('邮箱配置文件格式不正确。')
-        sender = mail_address(config.get('sender'), '发件邮箱地址')
-        recipient = mail_address(config.get('recipient'), '收件邮箱地址')
-        protected = config.get('authorization_code_dpapi')
-        if isinstance(protected, str):
-            if not running_in_wsl():
-                raise ValueError('此邮箱配置使用 Windows DPAPI。请在当前 Linux 会话重新保存授权码。')
-            code = windows_dpapi(base64.b64decode(protected, validate=True), protect=False).decode('ascii')
-        elif config.get('authorization_code_keyring') is True:
-            code = linux_keyring(directory, sender)
-        else:
-            raise ValueError('邮箱配置缺少授权码存储信息。')
-        return dict(sender=sender, recipient=recipient, authorization_code=mail_authorization_code(code))
     except FileNotFoundError:
-        raise SystemExit('请先运行 configure，填写 QQ 邮箱和 SMTP 授权码。') from None
-    except json.JSONDecodeError:
-        raise SystemExit('邮箱配置文件无法读取，请重新运行 configure。') from None
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError('旧版 mail.json 格式不正确。')
+    return config
+
+
+def stored_authorization_code(directory, sender, legacy):
+    if sys.platform == 'darwin':
+        return mac_keychain(sender)
+    protected = legacy.get('authorization_code_dpapi')
+    if running_in_wsl() and legacy.get('authorization_code_keyring') is not True:
+        if legacy.get('sender') != sender or not isinstance(protected, str):
+            raise MailCredentialError('当前发件邮箱没有旧版 DPAPI 配置。请填写 config.toml 的授权码。')
+        return windows_dpapi(base64.b64decode(protected, validate=True)).decode('ascii')
+    if isinstance(protected, str) and sys.platform == 'linux':
+        raise MailCredentialError('旧版邮箱配置使用 Windows DPAPI。请填写当前 Linux 的 config.toml。')
+    return linux_keyring(directory, sender)
+
+
+def load_config(directory, mail=None):
+    try:
+        config = read_legacy_mail(directory) if mail is None else mail
+        sender = config.get('sender', '')
+        recipient = config.get('recipient', '')
+        if not isinstance(sender, str) or not isinstance(recipient, str):
+            raise ValueError('发件邮箱和收件邮箱应使用字符串。')
+        if not sender.strip() or not recipient.strip():
+            return None
+        sender = mail_address(sender, '发件邮箱地址')
+        recipient = mail_address(recipient, '收件邮箱地址')
+        code = config.get('authorization_code', '') if mail is not None else ''
+        if not isinstance(code, str):
+            raise ValueError('邮件授权码应使用字符串。')
+        if not code.strip():
+            legacy = config if mail is None else {}
+            if mail is not None and running_in_wsl():
+                legacy = read_legacy_mail(directory)
+            code = stored_authorization_code(directory, sender, legacy)
+        return dict(sender=sender, recipient=recipient, authorization_code=mail_authorization_code(code))
     except MailCredentialError as error:
         raise SystemExit(str(error)) from None
     except OSError:
-        raise SystemExit('无法读取当前用户的邮箱配置，请重新运行 configure。') from None
+        raise SystemExit('无法读取当前用户的邮箱配置，请检查 config.toml。') from None
     except ValueError as error:
-        raise SystemExit(f'{error} 请重新运行 configure。') from None
+        raise SystemExit(f'{error} 请检查 config.toml。') from None
 
 
 def try_process_lock(lock, *, reader=False):
@@ -1020,14 +1064,14 @@ def serve_dashboard(directory, port):
                     server.handle_request()
 
 
-def spawn_background(directory, command, options, lock_name, log_name):
+def spawn_background(directory, command, lock_name, log_name):
     stdout_path = directory / log_name
     launch_options = ({'creationflags': subprocess.DETACHED_PROCESS} if IS_WINDOWS else
                       {'start_new_session': True})
     with stdout_path.open('ab') as output:
         process = subprocess.Popen(
-            [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), '--state-dir', str(directory),
-             *options, command], stdin=subprocess.DEVNULL,
+            [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), command],
+            stdin=subprocess.DEVNULL,
             stdout=output, stderr=subprocess.STDOUT, **launch_options,
         )
     for _ in range(25):
@@ -1041,63 +1085,60 @@ def spawn_background(directory, command, options, lock_name, log_name):
     raise SystemExit(f'尚未确认进程启动，请查看 {stdout_path}')
 
 
-def start_background(directory, interval):
-    config = load_config(directory)
+def start_background(directory, mail):
     if find_spec('playwright') is None:
         raise SystemExit('请使用脚本目录内的 .venv/bin/python 运行。')
     if active_pid(directory) is not None:
         raise SystemExit('扫描任务已运行。可用 status 查看。')
-    with report_smtp_errors():
-        with qq_smtp(config):
-            pass
-    pid = spawn_background(directory, 'run', ['--interval', str(interval)], 'process.lock', 'resident.log')
+    config = load_config(directory, mail)
+    if config is not None:
+        with report_smtp_errors():
+            with qq_smtp(config):
+                pass
+    pid = spawn_background(directory, 'run', 'process.lock', 'resident.log')
     print(f'后台进程已启动（PID {pid}）。请在专用浏览器登录。日志：{directory / "resident.log"}')
 
 
 def main():
     global WORKER_STOP_MARKER
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--state-dir', type=Path, default=STATE_DIR, help='本机账号、浏览器会话和运行记录目录')
-    parser.add_argument('--interval', type=int, default=30, help='扫描间隔秒数，默认 30')
-    parser.add_argument('--port', type=int, default=DASHBOARD_PORT, help='本机状态页端口，默认 8765')
-    parser.add_argument('command', choices=('configure', 'test-mail', 'check', 'run', 'start', 'status', 'stop',
+    parser = argparse.ArgumentParser(description=__doc__, epilog='运行参数和邮件设置见脚本旁的 config.toml。')
+    parser.add_argument('command', choices=('test-mail', 'check', 'run', 'start', 'status', 'stop',
                                             'dashboard', 'dashboard-start', 'dashboard-stop'))
     args = parser.parse_args()
-    if args.interval < 10:
-        parser.error('扫描间隔至少 10 秒。')
-    if not 1 <= args.port <= 65535:
-        parser.error('请输入 1 到 65535 之间的端口。')
-    directory = args.state_dir.expanduser().resolve()
+    settings = read_settings(CONFIG_PATH)
+    directory = settings.directory
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     logging.Formatter.converter = staticmethod(lambda timestamp: datetime.fromtimestamp(timestamp, BEIJING).timetuple())
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
-    if args.command == 'configure':
-        configure(directory)
-    elif args.command == 'test-mail':
-        with report_smtp_errors():
-            send_mail(load_config(directory), '中科大学术报告通知测试', 'QQ 邮箱通知已配置，可接收选课成功邮件。')
-        print('测试邮件已交给 QQ 邮箱。')
+    if args.command == 'test-mail':
+        config = load_config(directory, settings.mail)
+        if config is None:
+            print('邮件通知未启用。')
+        else:
+            with report_smtp_errors():
+                send_mail(config, '中科大学术报告通知测试', 'QQ 邮箱通知已配置，可接收选课成功邮件。')
+            print('测试邮件已交给 QQ 邮箱。')
     elif args.command in ('check', 'run'):
         signal.signal(signal.SIGTERM, lambda *_args: STOP.set())
         signal.signal(signal.SIGINT, lambda *_args: STOP.set())
         with exclusive_runner(directory) as marker:
             WORKER_STOP_MARKER = marker
             preview = args.command == 'check'
-            status = WorkerStatus(directory, args.interval)
+            status = WorkerStatus(directory, settings.interval)
             status.update('starting', '正在启动只读预览。' if preview else '正在启动选课浏览器。')
             try:
-                browser_loop(directory, args.interval, preview=preview, status=status)
+                browser_loop(directory, settings.interval, preview=preview, status=status, mail=settings.mail)
             finally:
                 status.update('stopped', '只读预览已退出。' if preview else '选课进程已退出。', auth='unknown')
     elif args.command == 'start':
-        start_background(directory, args.interval)
+        start_background(directory, settings.mail)
     elif args.command == 'dashboard':
-        serve_dashboard(directory, args.port)
+        serve_dashboard(directory, settings.port)
     elif args.command == 'dashboard-start':
         if active_pid(directory, DASHBOARD_LOCK) is not None:
             raise SystemExit('状态页服务已在运行。')
-        spawn_background(directory, 'dashboard', ['--port', str(args.port)], DASHBOARD_LOCK, 'dashboard.log')
-        print(f'状态页已启动：http://127.0.0.1:{args.port}/')
+        spawn_background(directory, 'dashboard', DASHBOARD_LOCK, 'dashboard.log')
+        print(f'状态页已启动：http://127.0.0.1:{settings.port}/')
     elif args.command == 'dashboard-stop':
         pid = active_pid(directory, DASHBOARD_LOCK)
         if pid:
