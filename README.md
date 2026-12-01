@@ -1,17 +1,16 @@
 # 中科大学术报告选课助手
 
-在 Windows 的 WSL 2（Ubuntu）中运行的 Python 脚本。它通过 Linux 版 Microsoft Edge 查询中科大研究生综合服务平台的学术报告，按高新地点、截止时间和余量筛选。选课后按报告编号核对「已选报告」，核对成功后通过 QQ 邮箱发送通知。
+适用于 Linux 桌面和 Windows WSL 2（Ubuntu）的 Python 脚本。它通过 Linux 版 Microsoft Edge 查询中科大研究生综合服务平台的学术报告，按高新地点、截止时间和余量筛选。选课后按报告编号核对「已选报告」，核对成功后通过 QQ 邮箱发送通知。
 
 ## 运行环境
 
-- 启用了 WSLg 图形应用支持的 WSL 2 Ubuntu。[微软 WSL 图形应用说明](https://learn.microsoft.com/windows/wsl/tutorials/gui-apps)
-- WSL 内安装的 Linux 版 Microsoft Edge 稳定版。在 Ubuntu 中安装微软提供的 `.deb` 安装包后，可用 `microsoft-edge-stable --version` 检查。[Microsoft Edge 下载页](https://www.microsoft.com/edge/download)
+- Linux 图形桌面，或启用 WSLg 图形应用支持的 WSL 2 Ubuntu。[微软 WSL 图形应用说明](https://learn.microsoft.com/windows/wsl/tutorials/gui-apps)
+- Linux 版 Microsoft Edge 稳定版。在 Ubuntu 中安装微软提供的 `.deb` 安装包后，可用 `microsoft-edge-stable --version` 检查。[Microsoft Edge 下载页](https://www.microsoft.com/edge/download)
 - Python 3.12 或更新版本，以及可用的 Git 和 `venv`。Ubuntu 可通过 `sudo apt install git python3 python3-venv` 安装这些工具。
-- 配置 QQ 邮件时，脚本通过 WSL 互操作调用 Windows 的 DPAPI，用当前 Windows 用户加密 SMTP 授权码。
 
 ## 安装与只读预览
 
-在 Ubuntu 终端执行下列命令。Playwright 使用已安装的 Edge 稳定版通道。[Playwright 浏览器通道说明](https://playwright.dev/python/docs/browsers#google-chrome--microsoft-edge)
+在 Linux 或 WSL 终端执行下列命令。Playwright 使用已安装的 Edge 稳定版通道。[Playwright 浏览器通道说明](https://playwright.dev/python/docs/browsers#google-chrome--microsoft-edge)
 
 ```bash
 git clone https://github.com/XirroZheng/-.git ustc-academic-reports
@@ -26,6 +25,11 @@ python ustc-academic-report-edge.py check
 
 ## 配置邮件与正式运行
 
+QQ SMTP 授权码的存储方式取决于运行环境。
+
+- **普通 Linux**使用当前桌面用户的 Secret Service 钥匙串，例如 GNOME Keyring。在 Debian 或 Ubuntu 可执行 `sudo apt install libsecret-tools` 安装 `secret-tool`。请在钥匙串可用且已解锁的同一个桌面会话运行 `configure`、`test-mail` 和 `start`。[secret-tool 使用说明](https://manpages.debian.org/unstable/libsecret-tools/secret-tool.1.en.html)
+- **WSL**通过 Windows 互操作使用当前 Windows 用户的 DPAPI。已有的 DPAPI 邮箱配置升级后可直接使用。
+
 在 QQ 邮箱开启 SMTP 服务并生成授权码。运行 `configure`，按提示输入发件邮箱、收件邮箱和 SMTP 授权码。收件邮箱留空时使用发件邮箱。`test-mail` 会发送一封真实测试邮件。
 
 ```bash
@@ -33,7 +37,7 @@ python ustc-academic-report-edge.py configure
 python ustc-academic-report-edge.py test-mail
 ```
 
-**`start` 会自动提交符合条件的真实选课。** 启动前请先用 `check` 查看筛选结果。启动后保持 Windows 唤醒、WSL 运行以及专用 Edge 窗口打开。登录失效或出现未识别的弹窗时，在专用 Edge 窗口处理，脚本随后继续扫描。
+**`start` 会自动提交符合条件的真实选课。** 启动前请先用 `check` 查看筛选结果。启动后保持电脑唤醒、图形会话运行以及专用 Edge 窗口打开。登录失效或出现未识别的弹窗时，在专用 Edge 窗口处理，脚本随后继续扫描。
 
 ```bash
 python ustc-academic-report-edge.py dashboard-start
@@ -56,6 +60,6 @@ python ustc-academic-report-edge.py dashboard-stop
 
 ## 本机数据
 
-默认数据目录为脚本旁的 `state/`，集中保存专用 Edge 配置、SQLite 记录、日志和加密邮箱配置。切换 Windows 用户后需要重新配置邮箱。部署到另一台电脑时，请重新完成学校登录和邮箱配置。发布代码时应将本机数据目录留在本机。
+默认数据目录为脚本旁的 `state/`，保存专用 Edge 配置、SQLite 记录、日志和邮件设置。普通 Linux 的授权码保存在钥匙串中，同一发送账号在不同数据目录使用独立条目。移动数据目录后请重新运行 `configure`。WSL 的授权码以 DPAPI 加密形式存放在当前数据目录下。换电脑或换用户时，请重新完成学校登录和邮箱配置。发布代码时应将本机数据目录留在本机。
 
 可用 `python ustc-academic-report-edge.py --help` 查看全部命令与选项。

@@ -751,6 +751,38 @@ def mail_authorization_code(value):
     return code
 
 
+class MailCredentialError(RuntimeError):
+    pass
+
+
+def running_in_wsl():
+    return sys.platform == 'linux' and (
+        'microsoft' in os.uname().release.casefold()
+        or bool(os.environ.get('WSL_DISTRO_NAME') or os.environ.get('WSL_INTEROP'))
+    )
+
+
+def linux_keyring(directory, sender, *, code=None):
+    # Use the same slot when updating this account, and separate other accounts and state directories.
+    profile = hashlib.sha256(os.fsencode(directory.resolve())).hexdigest()
+    attributes = ['service', 'ustc-academic-reports', 'profile', profile, 'account', sender]
+    operation = ['lookup'] if code is None else ['store', '--label=中科大学术报告 QQ SMTP']
+    try:
+        result = subprocess.run(['secret-tool', *operation, *attributes],
+                                input=b'' if code is None else code.encode('ascii'),
+                                capture_output=True, timeout=20)
+    except FileNotFoundError:
+        raise MailCredentialError('缺少 secret-tool。请安装 libsecret-tools 或发行版提供的对应软件包。') from None
+    except (OSError, subprocess.SubprocessError):
+        raise MailCredentialError('无法访问 Linux 钥匙串。请在同一桌面用户会话中解锁钥匙串后重试。') from None
+    if code is None and not result.stdout and not result.stderr:
+        raise MailCredentialError('钥匙串中没有此邮箱的授权码。请在当前数据目录运行 configure。')
+    if result.returncode:
+        raise MailCredentialError('钥匙串操作失败。请确认 Secret Service 正在运行、钥匙串已解锁，然后重试。')
+    if code is None:
+        return result.stdout.decode('ascii', errors='replace')
+
+
 def windows_dpapi(value, *, protect):
     # WSL interop is used only here. Pass secrets through anonymous pipes.
     method = 'Protect' if protect else 'Unprotect'
@@ -779,10 +811,14 @@ def configure(directory):
         raise SystemExit(f'{error} 请重新运行 configure。') from None
     config = dict(sender=sender, recipient=recipient)
     try:
-        encrypted = windows_dpapi(code.encode('ascii'), protect=True)
-    except OSError as error:
+        if running_in_wsl():
+            encrypted = windows_dpapi(code.encode('ascii'), protect=True)
+            config['authorization_code_dpapi'] = base64.b64encode(encrypted).decode('ascii')
+        else:
+            linux_keyring(directory, sender, code=code)
+            config['authorization_code_keyring'] = True
+    except (MailCredentialError, OSError) as error:
         raise SystemExit(str(error)) from None
-    config['authorization_code_dpapi'] = base64.b64encode(encrypted).decode('ascii')
     write_json(directory / 'mail.json', config)
     print('QQ 邮件配置已保存。可运行 test-mail 验证收信。')
 
@@ -792,17 +828,24 @@ def load_config(directory):
         config = json.loads((directory / 'mail.json').read_text(encoding='utf-8'))
         if not isinstance(config, dict):
             raise ValueError('邮箱配置文件格式不正确。')
+        sender = mail_address(config.get('sender'), '发件邮箱地址')
+        recipient = mail_address(config.get('recipient'), '收件邮箱地址')
         protected = config.get('authorization_code_dpapi')
-        if not isinstance(protected, str):
-            raise ValueError('请在本机 Ubuntu 中运行 configure，保存 QQ 邮箱授权码。')
-        code = windows_dpapi(base64.b64decode(protected, validate=True), protect=False).decode('ascii')
-        return dict(sender=mail_address(config.get('sender'), '发件邮箱地址'),
-                    recipient=mail_address(config.get('recipient'), '收件邮箱地址'),
-                    authorization_code=mail_authorization_code(code))
+        if isinstance(protected, str):
+            if not running_in_wsl():
+                raise ValueError('此邮箱配置使用 Windows DPAPI。请在当前 Linux 会话重新保存授权码。')
+            code = windows_dpapi(base64.b64decode(protected, validate=True), protect=False).decode('ascii')
+        elif config.get('authorization_code_keyring') is True:
+            code = linux_keyring(directory, sender)
+        else:
+            raise ValueError('邮箱配置缺少授权码存储信息。')
+        return dict(sender=sender, recipient=recipient, authorization_code=mail_authorization_code(code))
     except FileNotFoundError:
         raise SystemExit('请先运行 configure，填写 QQ 邮箱和 SMTP 授权码。') from None
     except json.JSONDecodeError:
         raise SystemExit('邮箱配置文件无法读取，请重新运行 configure。') from None
+    except MailCredentialError as error:
+        raise SystemExit(str(error)) from None
     except OSError:
         raise SystemExit('无法读取当前用户的邮箱配置，请重新运行 configure。') from None
     except ValueError as error:
