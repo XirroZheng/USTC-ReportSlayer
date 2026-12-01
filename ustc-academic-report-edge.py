@@ -29,6 +29,8 @@ import time
 import tomllib
 import unicodedata
 from urllib.parse import urlparse
+from urllib.request import ProxyHandler, build_opener
+import webbrowser
 
 
 IS_WINDOWS = os.name == 'nt'
@@ -45,8 +47,13 @@ FRAME = '#iframeContent_xsbgglappustcxsbgxk'
 UNSELECTED = 'wxbg-index-table'
 SELECTED = 'yxbg-index-table'
 BEIJING = timezone(timedelta(hours=8))
-STATE_DIR = Path(__file__).resolve().parent / 'state'
-CONFIG_PATH = STATE_DIR.parent / 'config.toml'
+SCRIPT_DIR = Path(__file__).resolve().parent
+USER_CONFIG_PATH = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'ustc-report-slayer' / 'config.toml'
+USER_STATE_DIR = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / 'ustc-report-slayer'
+LEGACY_STATE_DIR = SCRIPT_DIR / 'state'
+LEGACY_CONFIG_PATH = SCRIPT_DIR / 'config.toml'
+STATE_DIR = LEGACY_STATE_DIR if LEGACY_STATE_DIR.is_dir() else USER_STATE_DIR
+CONFIG_PATH = LEGACY_CONFIG_PATH if LEGACY_CONFIG_PATH.is_file() and not USER_CONFIG_PATH.exists() else USER_CONFIG_PATH
 DEFAULT_INTERVAL = 30
 DASHBOARD_PORT = 8765
 DASHBOARD_LOCK = 'dashboard.lock'
@@ -54,6 +61,8 @@ STATUS_FILE = 'health.json'
 STOP = Event()
 WORKER_STOP_MARKER = None
 LOG = logging.getLogger('ustc-report')
+SMTP_HOST = 'smtp.qq.com'
+SMTP_PORT = 465
 LOCATION_PREFIXES = ('高新', '中国科学技术大学高新校区', '中国科大高新校区', '中科大高新校区',
                      '合肥高新区', '合肥市高新区', '合肥高新技术产业开发区', '合肥市高新技术产业开发区')
 
@@ -208,7 +217,8 @@ class Ledger:
 
 @contextmanager
 def qq_smtp(config):
-    with smtplib.SMTP_SSL('smtp.qq.com', 465, timeout=15, context=ssl.create_default_context()) as server:
+    with smtplib.SMTP_SSL(config.get('smtp_host', SMTP_HOST), config.get('smtp_port', SMTP_PORT),
+                         timeout=15, context=ssl.create_default_context()) as server:
         server.login(config['sender'], config['authorization_code'])
         yield server
 
@@ -231,9 +241,9 @@ def report_smtp_errors():
     try:
         yield
     except smtplib.SMTPAuthenticationError:
-        raise SystemExit('QQ SMTP 登录失败。请检查发件邮箱、IMAP/SMTP 开启状态和授权码，再运行 configure。') from None
+        raise SystemExit('SMTP 登录失败。请检查 config.toml 的发件邮箱、SMTP 服务状态和授权码。') from None
     except (smtplib.SMTPException, OSError) as error:
-        raise SystemExit(f'QQ SMTP 连接或发信失败（{type(error).__name__}）。请检查网络后重试。') from None
+        raise SystemExit(f'SMTP 连接或发信失败（{type(error).__name__}）。请检查网络和 SMTP 设置。') from None
 
 
 def send_pending(ledger, config):
@@ -660,12 +670,23 @@ def open_edge(playwright, directory):
                          f'且该专用配置目录可写、未被占用。\n{error}') from None
 
 
-def browser_loop(directory, interval, preview=False, status=None, mail=None):
+def browser_loop(directory, interval, preview=False, status=None, mail=None, dashboard_port=None):
     try:
         from playwright.sync_api import Error, sync_playwright
     except ImportError:
-        raise SystemExit('请使用脚本目录内的 .venv/bin/python 运行。') from None
-    config = None if preview else load_config(directory, mail)
+        raise SystemExit('请使用 ./start.sh 安装 Playwright。') from None
+    config = None
+    mail_warning = None
+    if not preview:
+        try:
+            config = load_config(directory, mail)
+        except SystemExit as error:
+            if dashboard_port is None:
+                raise
+            mail_warning = str(error)
+            LOG.warning('本次扫描关闭邮件通知。%s', mail_warning)
+        if status:
+            status.update(mail_configured=config is not None, mail_warning=mail_warning)
     ledger = None if preview else Ledger(directory / 'reports.sqlite3')
     with sync_playwright() as playwright:
         context = open_edge(playwright, directory)
@@ -673,6 +694,10 @@ def browser_loop(directory, interval, preview=False, status=None, mail=None):
         try:
             page = context.pages[0] if context.pages else context.new_page()
             portal = BrowserPortal(page, status)
+            if dashboard_port is not None:
+                dashboard_page = context.new_page()
+                dashboard_page.goto(dashboard_url(dashboard_port), wait_until='domcontentloaded', timeout=10_000)
+                page.bring_to_front()
             needs_portal = True
             waiting = False
             while not worker_stopping():
@@ -680,11 +705,13 @@ def browser_loop(directory, interval, preview=False, status=None, mail=None):
                     raise SystemExit('专用浏览器已关闭。重新运行 start 或 run 可恢复。')
                 try:
                     portal.check_native_dialog()
-                    if config:
-                        send_pending(ledger, config)
                     if needs_portal:
                         page.goto(PORTAL, wait_until='domcontentloaded', timeout=30_000)
                         needs_portal = False
+                        if dashboard_port is not None and status:
+                            status.update(pages_open=True)
+                    if config:
+                        send_pending(ledger, config)
                     login_required = portal.login_required()
                     if login_required or not portal.ready():
                         if status:
@@ -818,12 +845,13 @@ class Settings:
     mail: dict | None
 
 
-def read_settings(path):
+def read_settings(path, default_directory=None):
+    default_directory = default_directory if default_directory is not None else path.parent / 'state'
     try:
         with path.open('rb') as file:
             data = tomllib.load(file)
     except FileNotFoundError:
-        return Settings(path.parent / 'state', DEFAULT_INTERVAL, DASHBOARD_PORT, None)
+        return Settings(default_directory, DEFAULT_INTERVAL, DASHBOARD_PORT, None)
     except (OSError, ValueError) as error:
         raise SystemExit(f'无法读取 {path.name}。{error}') from None
 
@@ -838,7 +866,7 @@ def read_settings(path):
     port = dashboard.get('port', DASHBOARD_PORT)
     if type(port) is not int or not 1 <= port <= 65535:
         raise SystemExit('config.toml 中的 dashboard.port 应为 1 到 65535 的整数。')
-    directory = scanner.get('state_dir', 'state')
+    directory = scanner.get('state_dir', str(default_directory))
     if not isinstance(directory, str) or not directory.strip():
         raise SystemExit('config.toml 中的 scanner.state_dir 应为目录路径。')
     directory = (path.parent / Path(directory).expanduser()).resolve()
@@ -853,6 +881,43 @@ def read_legacy_mail(directory):
     if not isinstance(config, dict):
         raise ValueError('旧版 mail.json 格式不正确。')
     return config
+
+
+def ensure_config(path, directory):
+    if path.exists():
+        return
+    try:
+        legacy = read_legacy_mail(directory)
+        sender = json.dumps(legacy.get('sender', ''), ensure_ascii=False)
+        recipient = json.dumps(legacy.get('recipient', ''), ensure_ascii=False)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with NamedTemporaryFile('w', encoding='utf-8', dir=path.parent, delete=False) as file:
+            temporary = Path(file.name)
+            file.write(f'''# 修改后重新启动相应服务。
+[scanner]
+interval_seconds = {DEFAULT_INTERVAL}
+# state_dir = "/path/to/state"
+
+[dashboard]
+port = {DASHBOARD_PORT}
+
+[mail]
+# 发件或收件邮箱任一留空时关闭通知。
+sender = {sender}
+recipient = {recipient}
+smtp_host = "{SMTP_HOST}"
+smtp_port = {SMTP_PORT}
+# 可填写 SMTP 授权码，或留空读取已有的系统凭据。
+authorization_code = ""
+''')
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            pass
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f'无法创建 {path}。{error}') from None
 
 
 def stored_authorization_code(directory, sender, legacy):
@@ -879,15 +944,26 @@ def load_config(directory, mail=None):
             return None
         sender = mail_address(sender, '发件邮箱地址')
         recipient = mail_address(recipient, '收件邮箱地址')
+        host = config.get('smtp_host', SMTP_HOST)
+        port = config.get('smtp_port', SMTP_PORT)
+        if not isinstance(host, str) or not host or re.search(r'\s', host):
+            raise ValueError('smtp_host 应为非空 SMTP 主机名。')
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError('smtp_port 应为 1 到 65535 的整数。')
         code = config.get('authorization_code', '') if mail is not None else ''
         if not isinstance(code, str):
             raise ValueError('邮件授权码应使用字符串。')
         if not code.strip():
+            if host.lower() != SMTP_HOST:
+                raise ValueError('自定义 SMTP 主机需要在 config.toml 中填写授权码。')
             legacy = config if mail is None else {}
             if mail is not None and running_in_wsl():
                 legacy = read_legacy_mail(directory)
             code = stored_authorization_code(directory, sender, legacy)
-        return dict(sender=sender, recipient=recipient, authorization_code=mail_authorization_code(code))
+        code = mail_authorization_code(code) if host.lower() == SMTP_HOST else code.rstrip('\r\n')
+        if not code.strip():
+            raise ValueError('SMTP 授权码为空。')
+        return dict(sender=sender, recipient=recipient, authorization_code=code, smtp_host=host, smtp_port=port)
     except MailCredentialError as error:
         raise SystemExit(str(error)) from None
     except OSError:
@@ -1085,27 +1161,81 @@ def spawn_background(directory, command, lock_name, log_name):
     raise SystemExit(f'尚未确认进程启动，请查看 {stdout_path}')
 
 
-def start_background(directory, mail):
+def dashboard_url(port):
+    return f'http://127.0.0.1:{port}/'
+
+
+def start_dashboard(settings):
+    directory = settings.directory
+    pid = active_pid(directory, DASHBOARD_LOCK)
+    if pid is None:
+        pid = spawn_background(directory, 'dashboard', DASHBOARD_LOCK, 'dashboard.log')
+    if not pid:
+        raise SystemExit('状态页正在初始化，请稍后重试。')
+    try:
+        with build_opener(ProxyHandler({})).open(dashboard_url(settings.port) + 'status.json', timeout=3) as response:
+            payload = json.load(response)
+            if not isinstance(payload, dict) or 'state' not in payload or 'detail' not in payload:
+                raise ValueError('unexpected status response')
+    except (OSError, ValueError):
+        raise SystemExit(f'状态页端口 {settings.port} 未响应，请检查 {directory / "dashboard.log"}。') from None
+    return pid
+
+
+def report_mail_startup(settings, status):
+    mail_enabled = status.get('mail_configured')
+    warning = status.get('mail_warning')
+    if mail_enabled is None:
+        try:
+            mail_enabled = load_config(settings.directory, settings.mail) is not None
+        except SystemExit as error:
+            warning = str(error)
+    if mail_enabled:
+        print('服务已启动，已配置邮箱和 SMTP。')
+    else:
+        print(f'服务已启动。可在 {CONFIG_PATH} 配置邮箱和 SMTP。')
+        if warning:
+            print(f'邮件通知未启用。{warning}')
+
+
+def start_services(settings):
+    directory = settings.directory
     if find_spec('playwright') is None:
-        raise SystemExit('请使用脚本目录内的 .venv/bin/python 运行。')
-    if active_pid(directory) is not None:
-        raise SystemExit('扫描任务已运行。可用 status 查看。')
-    config = load_config(directory, mail)
-    if config is not None:
-        with report_smtp_errors():
-            with qq_smtp(config):
-                pass
-    pid = spawn_background(directory, 'run', 'process.lock', 'resident.log')
-    print(f'后台进程已启动（PID {pid}）。请在专用浏览器登录。日志：{directory / "resident.log"}')
+        raise SystemExit('请使用 ./start.sh 安装 Playwright。')
+    start_dashboard(settings)
+    pid = active_pid(directory)
+    if pid == 0:
+        raise SystemExit('扫描正在初始化，请稍后重试。')
+    if pid:
+        status = read_worker_status(directory)
+        if not status.get('pages_open') and not webbrowser.open_new_tab(dashboard_url(settings.port)):
+            print(f'可在浏览器打开状态页 {dashboard_url(settings.port)}')
+        print(f'扫描已在运行（PID {pid}）。状态页 {dashboard_url(settings.port)}')
+    else:
+        pid = spawn_background(directory, 'run-tabs', 'process.lock', 'resident.log')
+        deadline = time.monotonic() + 50
+        while True:
+            status = read_worker_status(directory)
+            if status.get('pid') != pid:
+                raise SystemExit(f'扫描退出，请查看 {directory / "resident.log"}。')
+            if status.get('pages_open'):
+                break
+            if time.monotonic() >= deadline:
+                raise SystemExit(f'扫描进程已启动，网页仍在打开。请查看 {directory / "resident.log"}。')
+            time.sleep(0.25)
+        print(f'已在 Edge 打开选课页和状态页 {dashboard_url(settings.port)}（扫描 PID {pid}）。')
+    report_mail_startup(settings, status)
 
 
 def main():
     global WORKER_STOP_MARKER
-    parser = argparse.ArgumentParser(description=__doc__, epilog='运行参数和邮件设置见脚本旁的 config.toml。')
+    parser = argparse.ArgumentParser(description=__doc__, epilog=f'运行参数和邮件设置见 {CONFIG_PATH}。')
     parser.add_argument('command', choices=('test-mail', 'check', 'run', 'start', 'status', 'stop',
-                                            'dashboard', 'dashboard-start', 'dashboard-stop'))
+                                            'dashboard', 'dashboard-start', 'dashboard-stop', 'run-tabs'))
     args = parser.parse_args()
-    settings = read_settings(CONFIG_PATH)
+    if args.command == 'start':
+        ensure_config(CONFIG_PATH, STATE_DIR)
+    settings = read_settings(CONFIG_PATH, STATE_DIR)
     directory = settings.directory
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     logging.Formatter.converter = staticmethod(lambda timestamp: datetime.fromtimestamp(timestamp, BEIJING).timetuple())
@@ -1118,7 +1248,7 @@ def main():
             with report_smtp_errors():
                 send_mail(config, '中科大学术报告通知测试', 'QQ 邮箱通知已配置，可接收选课成功邮件。')
             print('测试邮件已交给 QQ 邮箱。')
-    elif args.command in ('check', 'run'):
+    elif args.command in ('check', 'run', 'run-tabs'):
         signal.signal(signal.SIGTERM, lambda *_args: STOP.set())
         signal.signal(signal.SIGINT, lambda *_args: STOP.set())
         with exclusive_runner(directory) as marker:
@@ -1127,18 +1257,17 @@ def main():
             status = WorkerStatus(directory, settings.interval)
             status.update('starting', '正在启动只读预览。' if preview else '正在启动选课浏览器。')
             try:
-                browser_loop(directory, settings.interval, preview=preview, status=status, mail=settings.mail)
+                browser_loop(directory, settings.interval, preview=preview, status=status, mail=settings.mail,
+                             dashboard_port=settings.port if args.command == 'run-tabs' else None)
             finally:
                 status.update('stopped', '只读预览已退出。' if preview else '选课进程已退出。', auth='unknown')
     elif args.command == 'start':
-        start_background(directory, settings.mail)
+        start_services(settings)
     elif args.command == 'dashboard':
         serve_dashboard(directory, settings.port)
     elif args.command == 'dashboard-start':
-        if active_pid(directory, DASHBOARD_LOCK) is not None:
-            raise SystemExit('状态页服务已在运行。')
-        spawn_background(directory, 'dashboard', DASHBOARD_LOCK, 'dashboard.log')
-        print(f'状态页已启动：http://127.0.0.1:{settings.port}/')
+        start_dashboard(settings)
+        print(f'状态页已启动，访问 {dashboard_url(settings.port)}')
     elif args.command == 'dashboard-stop':
         pid = active_pid(directory, DASHBOARD_LOCK)
         if pid:
