@@ -13,7 +13,7 @@
 在 Linux 或 WSL 终端执行下列命令。Playwright 使用已安装的 Edge 稳定版通道。[Playwright 浏览器通道说明](https://playwright.dev/python/docs/browsers#google-chrome--microsoft-edge)
 
 ```bash
-git clone https://github.com/XirroZheng/-.git ustc-academic-reports
+git clone https://github.com/XirroZheng/USTC-ReportSlayer.git ustc-academic-reports
 cd ustc-academic-reports
 python3 -m venv .venv
 source .venv/bin/activate
