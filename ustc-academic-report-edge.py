@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""中科大高新地点学术报告常驻脚本（Microsoft Edge）。check 只读预览，start 正式运行。"""
+"""中科大高新及 B 站学术报告常驻脚本（Microsoft Edge）。check 只读预览，start 正式运行。"""
 
 import argparse
 from contextlib import contextmanager
@@ -54,7 +54,7 @@ LOG = logging.getLogger('ustc-report')
 SMTP_HOST = 'smtp.qq.com'
 SMTP_PORT = 465
 LOCATION_PREFIXES = ('高新', '中国科学技术大学高新校区', '中国科大高新校区', '中科大高新校区',
-                     '合肥高新区', '合肥市高新区', '合肥高新技术产业开发区', '合肥市高新技术产业开发区')
+                     '合肥高新区', '合肥市高新区', '合肥高新技术产业开发区', '合肥市高新技术产业开发区', 'b站')
 
 GRID_SNAPSHOT = r'''grid => {
     const visible = el => !!el && el.getClientRects().length > 0 &&
@@ -124,7 +124,7 @@ class Report:
 
 
 def matching_location(place):
-    normalized = re.sub(r'\s+', '', unicodedata.normalize('NFKC', place))
+    normalized = re.sub(r'\s+', '', unicodedata.normalize('NFKC', place)).casefold()
     return normalized.startswith(LOCATION_PREFIXES)
 
 
